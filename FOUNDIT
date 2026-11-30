@@ -1,0 +1,763 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <unistd.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+
+#define PORT 8080
+#define MAX_ITEMS 500
+#define MAX_REQUEST 16384
+
+typedef struct {
+    int id;
+    char type[20];
+    char name[100];
+    char category[60];
+    char location[100];
+    char description[300];
+} Item;
+
+Item items[MAX_ITEMS];
+int count = 0;
+
+/* ---------- FILE HANDLING ---------- */
+
+void loadItems(void) {
+    FILE *file = fopen("items.dat", "rb");
+    if (file == NULL)
+        return;
+
+    count = 0;
+
+    while (count < MAX_ITEMS &&
+           fread(&items[count], sizeof(Item), 1, file) == 1) {
+        count++;
+    }
+
+    fclose(file);
+}
+
+int saveItem(const Item *item) {
+    FILE *file = fopen("items.dat", "ab");
+
+    if (file == NULL)
+        return 0;
+
+    int success =
+        fwrite(item, sizeof(Item), 1, file) == 1;
+
+    if (fclose(file) != 0)
+        success = 0;
+
+    return success;
+}
+
+/* ---------- STRING FUNCTIONS ---------- */
+
+void decode(char *dest, const char *src, int max) {
+    int i = 0;
+
+    while (*src && *src != '&' && i < max - 1) {
+        if (*src == '+') {
+            dest[i++] = ' ';
+            src++;
+        }
+        else if (*src == '%' &&
+                 src[1] && src[2] &&
+                 isxdigit((unsigned char)src[1]) &&
+                 isxdigit((unsigned char)src[2])) {
+
+            char hex[3] = {src[1], src[2], '\0'};
+            dest[i++] = (char)strtol(hex, NULL, 16);
+            src += 3;
+        }
+        else {
+            dest[i++] = *src++;
+        }
+    }
+
+    dest[i] = '\0';
+}
+
+void getParam(const char *query, const char *key,
+              char *out, int size) {
+    out[0] = '\0';
+
+    if (query == NULL)
+        return;
+
+    size_t len = strlen(key);
+    const char *p = query;
+
+    while (*p) {
+        if (strncmp(p, key, len) == 0 && p[len] == '=') {
+            decode(out, p + len + 1, size);
+            return;
+        }
+
+        p = strchr(p, '&');
+
+        if (p == NULL)
+            return;
+
+        p++;
+    }
+}
+
+void escapeHTML(const char *src, char *dest, int size) {
+    int i = 0;
+
+    while (*src && i < size - 7) {
+        const char *replacement = NULL;
+
+        switch (*src) {
+            case '&': replacement = "&amp;"; break;
+            case '<': replacement = "&lt;"; break;
+            case '>': replacement = "&gt;"; break;
+            case '"': replacement = "&quot;"; break;
+            case '\'': replacement = "&#39;"; break;
+        }
+
+        if (replacement != NULL) {
+            int n = strlen(replacement);
+            memcpy(dest + i, replacement, n);
+            i += n;
+        }
+        else {
+            dest[i++] = *src;
+        }
+
+        src++;
+    }
+
+    dest[i] = '\0';
+}
+
+int containsIgnoreCase(const char *text,
+                       const char *search) {
+    if (*search == '\0')
+        return 1;
+
+    size_t len = strlen(search);
+
+    for (const char *p = text; *p; p++) {
+        if (strncasecmp(p, search, len) == 0)
+            return 1;
+    }
+
+    return 0;
+}
+
+/* ---------- WEBSITE DESIGN ---------- */
+
+void header(FILE *out, const char *title) {
+    fprintf(out,
+        "<!DOCTYPE html>"
+        "<html lang='en'>"
+        "<head>"
+        "<meta charset='UTF-8'>"
+        "<meta name='viewport' "
+        "content='width=device-width,initial-scale=1'>"
+        "<title>%s | FoundIt</title>"
+
+        "<style>"
+        "*{box-sizing:border-box}"
+
+        "body{margin:0;font-family:Arial,sans-serif;"
+        "background:#0b1220;color:#e8eefc}"
+
+        "nav{background:#111d32;padding:20px 7%%;"
+        "display:flex;justify-content:space-between;"
+        "align-items:center;flex-wrap:wrap;gap:12px}"
+
+        ".logo{font-size:26px;font-weight:bold;"
+        "color:#4dd9c0}"
+
+        "a{color:#dce8ff;text-decoration:none;"
+        "margin:8px}"
+
+        "a:hover{color:#4dd9c0}"
+
+        ".container{max-width:1050px;"
+        "margin:45px auto;padding:20px}"
+
+        ".hero{text-align:center;padding:65px 20px}"
+
+        "h1{font-size:42px;margin-bottom:15px}"
+        "h2{color:#4dd9c0}"
+
+        "p{color:#b5c4da;line-height:1.7}"
+
+        ".btn,button{display:inline-block;"
+        "background:#4dd9c0;color:#071321;"
+        "padding:13px 22px;border:0;"
+        "border-radius:9px;font-weight:bold;"
+        "cursor:pointer;margin:8px}"
+
+        ".btn2{background:#253b5a;color:white}"
+
+        ".grid{display:grid;"
+        "grid-template-columns:"
+        "repeat(auto-fit,minmax(260px,1fr));"
+        "gap:20px}"
+
+        ".card{background:#17243a;padding:25px;"
+        "border-radius:14px;"
+        "border:1px solid #2a3e5b;"
+        "overflow-wrap:anywhere}"
+
+        "input,select,textarea{width:100%%;"
+        "padding:13px;margin:10px 0 18px;"
+        "background:#0c1729;"
+        "border:1px solid #3c5270;"
+        "color:white;border-radius:8px;"
+        "font-size:15px}"
+
+        "label{font-weight:bold}"
+
+        "form{max-width:650px;margin:auto}"
+
+        ".tag{display:inline-block;"
+        "padding:6px 12px;border-radius:20px;"
+        "background:#263f5d;color:#65e4d0;"
+        "font-size:13px}"
+
+        ".lost{color:#ffb0a5}"
+        ".found{color:#80e8c6}"
+
+        "footer{text-align:center;padding:30px;"
+        "color:#8295b1}"
+
+        "</style></head><body>"
+
+        "<nav>"
+        "<span class='logo'>FoundIt.</span>"
+        "<div>"
+        "<a href='/'>Home</a>"
+        "<a href='/report?type=Lost'>Report Lost</a>"
+        "<a href='/report?type=Found'>Report Found</a>"
+        "<a href='/items'>Browse Items</a>"
+        "</div>"
+        "</nav>"
+
+        "<div class='container'>",
+        title
+    );
+}
+
+void footer(FILE *out) {
+    fprintf(out,
+        "</div>"
+        "<footer>"
+        "FoundIt | Smart Campus Lost & Found"
+        "<p>Built using C Programming</p>"
+        "</footer>"
+        "</body></html>"
+    );
+}
+
+/* ---------- HOME PAGE ---------- */
+
+void home(FILE *out) {
+    header(out, "Home");
+
+    fprintf(out,
+        "<section class='hero'>"
+        "<span class='tag'>C-Powered Campus Solution</span>"
+
+        "<h1>Lost Something?<br>"
+        "<span style='color:#4dd9c0'>"
+        "Let's Find It."
+        "</span></h1>"
+
+        "<p>A simple Lost & Found platform for "
+        "colleges, hostels, libraries and campuses.</p>"
+
+        "<a class='btn' href='/report?type=Lost'>"
+        "Report Lost Item</a>"
+
+        "<a class='btn btn2' href='/report?type=Found'>"
+        "Report Found Item</a>"
+
+        "</section>"
+
+        "<h2>How FoundIt Works</h2>"
+
+        "<div class='grid'>"
+
+        "<div class='card'>"
+        "<h2>01. Report</h2>"
+        "<p>Submit details about an item "
+        "you lost or found.</p>"
+        "</div>"
+
+        "<div class='card'>"
+        "<h2>02. Search</h2>"
+        "<p>Browse reports and search "
+        "for matching items.</p>"
+        "</div>"
+
+        "<div class='card'>"
+        "<h2>03. Recover</h2>"
+        "<p>Contact your campus lost-and-found "
+        "desk to verify ownership and "
+        "arrange the return.</p>"
+        "</div>"
+
+        "</div>"
+    );
+
+    footer(out);
+}
+
+/* ---------- REPORT FORM ---------- */
+
+void reportForm(FILE *out, const char *query) {
+    char type[20];
+
+    getParam(query, "type", type, sizeof(type));
+
+    if (strcmp(type, "Found") != 0)
+        strcpy(type, "Lost");
+
+    header(out, "Report");
+
+    fprintf(out,
+        "<h1>Report %s Item</h1>"
+        "<p>Enter the item details below.</p>"
+
+        "<div class='card'>"
+
+        "<form action='/submit' method='POST'>"
+
+        "<input type='hidden' name='type' value='%s'>"
+
+        "<label>Item Name</label>"
+        "<input name='name' "
+        "placeholder='e.g. Black Wallet' "
+        "required maxlength='99'>"
+
+        "<label>Category</label>"
+        "<select name='category'>"
+        "<option>Electronics</option>"
+        "<option>Books</option>"
+        "<option>Accessories</option>"
+        "<option>ID Cards</option>"
+        "<option>Other</option>"
+        "</select>"
+
+        "<label>Location</label>"
+        "<input name='location' "
+        "placeholder='e.g. College Library' "
+        "required maxlength='99'>"
+
+        "<label>Description</label>"
+        "<textarea name='description' rows='4' "
+        "maxlength='299' "
+        "placeholder='Describe the item'>"
+        "</textarea>"
+
+        "<button type='submit'>"
+        "Submit Report"
+        "</button>"
+
+        "</form></div>",
+        type, type
+    );
+
+    footer(out);
+}
+
+/* ---------- BROWSE AND SEARCH ---------- */
+
+void showItems(FILE *out, const char *query) {
+    char search[100];
+    char safeSearch[600];
+
+    getParam(query, "search", search, sizeof(search));
+    escapeHTML(search, safeSearch, sizeof(safeSearch));
+
+    header(out, "Browse");
+
+    fprintf(out,
+        "<h1>Browse Lost & Found Items</h1>"
+
+        "<form action='/items' method='GET'>"
+
+        "<input name='search' value='%s' "
+        "placeholder='Search by item name or location'>"
+
+        "<button type='submit'>Search Items</button>"
+
+        "</form>"
+
+        "<div class='grid'>",
+        safeSearch
+    );
+
+    int shown = 0;
+
+    for (int i = count - 1; i >= 0; i--) {
+        Item *it = &items[i];
+
+        int match =
+            containsIgnoreCase(it->name, search) ||
+            containsIgnoreCase(it->location, search) ||
+            containsIgnoreCase(it->category, search);
+
+        if (!match)
+            continue;
+
+        char name[600];
+        char category[360];
+        char location[600];
+        char description[1800];
+
+        escapeHTML(it->name, name, sizeof(name));
+        escapeHTML(it->category, category,
+                   sizeof(category));
+        escapeHTML(it->location, location,
+                   sizeof(location));
+        escapeHTML(it->description, description,
+                   sizeof(description));
+
+        fprintf(out,
+            "<div class='card'>"
+
+            "<span class='tag %s'>%s</span>"
+
+            "<h2>%s</h2>"
+
+            "<p><b>Category:</b> %s</p>"
+            "<p><b>Location:</b> %s</p>"
+            "<p><b>Description:</b> %s</p>"
+            "<p>Report ID: #%d</p>"
+
+            "</div>",
+
+            strcmp(it->type, "Lost") == 0
+                ? "lost" : "found",
+
+            it->type,
+            name,
+            category,
+            location,
+            description,
+            it->id
+        );
+
+        shown++;
+    }
+
+    if (shown == 0) {
+        fprintf(out,
+            "<div class='card'>"
+            "<h2>No matching items found</h2>"
+            "<p>Try a different search or "
+            "submit a new report.</p>"
+            "</div>"
+        );
+    }
+
+    fprintf(out, "</div>");
+
+    footer(out);
+}
+
+/* ---------- SAVE REPORT ---------- */
+
+void submit(FILE *out, const char *body) {
+    Item item = {0};
+
+    getParam(body, "type", item.type,
+             sizeof(item.type));
+
+    getParam(body, "name", item.name,
+             sizeof(item.name));
+
+    getParam(body, "category", item.category,
+             sizeof(item.category));
+
+    getParam(body, "location", item.location,
+             sizeof(item.location));
+
+    getParam(body, "description", item.description,
+             sizeof(item.description));
+
+    header(out, "Submitted");
+
+    if (count >= MAX_ITEMS ||
+        item.name[0] == '\0' ||
+        item.location[0] == '\0') {
+
+        fprintf(out,
+            "<div class='card'>"
+            "<h2>Unable to save report</h2>"
+            "<p>Please check your details "
+            "or storage capacity.</p>"
+            "</div>"
+        );
+    }
+    else {
+        if (strcmp(item.type, "Found") != 0)
+            strcpy(item.type, "Lost");
+
+        item.id = count + 1;
+
+        if (saveItem(&item)) {
+            items[count++] = item;
+
+            fprintf(out,
+                "<div class='card' "
+                "style='text-align:center'>"
+
+                "<h1>Report Submitted!</h1>"
+
+                "<p>Your report number is "
+                "<b>#%d</b>.</p>"
+
+                "<p>Keep this number "
+                "for reference.</p>"
+
+                "<a class='btn' href='/items'>"
+                "View All Items</a>"
+
+                "</div>",
+                item.id
+            );
+        }
+        else {
+            fprintf(out,
+                "<div class='card'>"
+                "<h2>Storage Error</h2>"
+                "<p>Could not save your report.</p>"
+                "</div>"
+            );
+        }
+    }
+
+    footer(out);
+}
+
+/* ---------- HTTP SERVER ---------- */
+
+void handleClient(int client) {
+    char request[MAX_REQUEST] = {0};
+
+    int received = 0;
+    int headerEnd = -1;
+
+    while (received < MAX_REQUEST - 1) {
+        int n = recv(
+            client,
+            request + received,
+            MAX_REQUEST - 1 - received,
+            0
+        );
+
+        if (n <= 0)
+            break;
+
+        received += n;
+        request[received] = '\0';
+
+        char *end = strstr(request, "\r\n\r\n");
+
+        if (end != NULL) {
+            headerEnd = (int)(end + 4 - request);
+            break;
+        }
+    }
+
+    if (headerEnd < 0) {
+        close(client);
+        return;
+    }
+
+    int contentLength = 0;
+
+    char *line = strstr(request, "\r\n");
+
+    if (line != NULL)
+        line += 2;
+
+    while (line != NULL &&
+           line < request + headerEnd - 2) {
+
+        if (strncasecmp(line, "Content-Length:", 15) == 0) {
+            contentLength = atoi(line + 15);
+            break;
+        }
+
+        char *next = strstr(line, "\r\n");
+
+        if (next == NULL)
+            break;
+
+        line = next + 2;
+    }
+
+    if (contentLength < 0 ||
+        contentLength > MAX_REQUEST - headerEnd - 1) {
+        close(client);
+        return;
+    }
+
+    while (received - headerEnd < contentLength) {
+        int n = recv(
+            client,
+            request + received,
+            MAX_REQUEST - 1 - received,
+            0
+        );
+
+        if (n <= 0)
+            break;
+
+        received += n;
+        request[received] = '\0';
+    }
+
+    if (received - headerEnd < contentLength) {
+        close(client);
+        return;
+    }
+
+    request[headerEnd + contentLength] = '\0';
+
+    char method[10] = {0};
+    char path[1024] = {0};
+
+    if (sscanf(request, "%9s %1023s",
+               method, path) != 2) {
+        close(client);
+        return;
+    }
+
+    char *query = strchr(path, '?');
+
+    if (query != NULL) {
+        *query = '\0';
+        query++;
+    }
+
+    FILE *out = fdopen(client, "w");
+
+    if (out == NULL) {
+        close(client);
+        return;
+    }
+
+    fprintf(out,
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html; charset=UTF-8\r\n"
+        "Connection: close\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "\r\n"
+    );
+
+    if (strcmp(method, "GET") == 0 &&
+        strcmp(path, "/") == 0) {
+
+        home(out);
+    }
+    else if (strcmp(method, "GET") == 0 &&
+             strcmp(path, "/report") == 0) {
+
+        reportForm(out, query);
+    }
+    else if (strcmp(method, "GET") == 0 &&
+             strcmp(path, "/items") == 0) {
+
+        showItems(out, query);
+    }
+    else if (strcmp(method, "POST") == 0 &&
+             strcmp(path, "/submit") == 0) {
+
+        submit(out, request + headerEnd);
+    }
+    else {
+        header(out, "Not Found");
+
+        fprintf(out,
+            "<h1>Page Not Found</h1>"
+            "<a class='btn' href='/'>Go Home</a>"
+        );
+
+        footer(out);
+    }
+
+    fclose(out);
+}
+
+/* ---------- MAIN FUNCTION ---------- */
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+
+    loadItems();
+
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+
+    if (server < 0) {
+        perror("Socket error");
+        return 1;
+    }
+
+    int yes = 1;
+
+    setsockopt(
+        server,
+        SOL_SOCKET,
+        SO_REUSEADDR,
+        &yes,
+        sizeof(yes)
+    );
+
+    struct sockaddr_in address = {0};
+
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = INADDR_ANY;
+    address.sin_port = htons(PORT);
+
+    if (bind(
+        server,
+        (struct sockaddr *)&address,
+        sizeof(address)
+    ) < 0) {
+        perror("Bind error");
+        close(server);
+        return 1;
+    }
+
+    if (listen(server, 10) < 0) {
+        perror("Listen error");
+        close(server);
+        return 1;
+    }
+
+    printf("=================================\n");
+    printf("       FoundIt Website\n");
+    printf("=================================\n");
+    printf("Server running on port %d\n", PORT);
+    printf("Open the Replit web preview.\n");
+    printf("=================================\n");
+
+    fflush(stdout);
+
+    while (1) {
+        int client = accept(server, NULL, NULL);
+
+        if (client >= 0)
+            handleClient(client);
+    }
+
+    close(server);
+    return 0;
+}
